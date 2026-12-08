@@ -14,7 +14,7 @@ import subprocess
 import posixpath
 import zipfile
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from daily_tools_lib.publication import move_without_overwrite
 
@@ -27,6 +27,13 @@ EXTRA_CONVERSION_CSS = (
     "text-rendering: optimizeSpeed !important; "
     "}"
 )
+
+EPUB_NS = {
+    "container": "urn:oasis:names:tc:opendocument:xmlns:container",
+    "opf": "http://www.idpf.org/2007/opf",
+    "ncx": "http://www.daisy.org/z3986/2005/ncx/",
+    "h": "http://www.w3.org/1999/xhtml",
+}
 
 
 def clean_author(author):
@@ -105,10 +112,22 @@ def epub_target(document, href):
     return path, unquote(link.fragment)
 
 
-def spine_headings(archive, opf_path, items, spine, ns):
-    headings = []
+def epub_package(archive):
+    container = ET.fromstring(archive.read("META-INF/container.xml"))
+    rootfile = container.find("container:rootfiles/container:rootfile", EPUB_NS)
+    if rootfile is None:
+        raise ValueError("EPUB has no package reference")
+    opf_path = rootfile.attrib["full-path"]
+    package = ET.fromstring(archive.read(opf_path))
+    return (
+        opf_path,
+        package.findall("opf:manifest/opf:item", EPUB_NS),
+        package.find("opf:spine", EPUB_NS),
+    )
+
+
+def spine_documents(archive, opf_path, items, spine):
     by_id = {item.get("id"): item for item in items}
-    tags = {f"{{{ns['h']}}}h{rank}": rank for rank in (1, 2, 3)}
     for ref in spine if spine is not None else []:
         item = by_id.get(ref.get("idref"))
         if item is None or ref.get("linear") == "no":
@@ -121,6 +140,13 @@ def spine_headings(archive, opf_path, items, spine, ns):
             document = ET.fromstring(archive.read(path))
         except (KeyError, ET.ParseError):
             continue
+        yield path, document
+
+
+def spine_headings(archive, opf_path, items, spine, ns):
+    headings = []
+    tags = {f"{{{ns['h']}}}h{rank}": rank for rank in (1, 2, 3)}
+    for path, document in spine_documents(archive, opf_path, items, spine):
         for element in document.iter():
             rank = tags.get(element.tag)
             if rank is not None:
@@ -128,6 +154,150 @@ def spine_headings(archive, opf_path, items, spine, ns):
                 if title:
                     headings.append((rank, title, (path, element.get("id", ""))))
     return headings
+
+
+def navigation_documents(archive, opf_path, items, spine):
+    ncx_id = spine.get("toc") if spine is not None else None
+    for item in items:
+        is_nav = "nav" in item.get("properties", "").split()
+        is_ncx = (item.get("id") == ncx_id or
+                  item.get("media-type") == "application/x-dtbncx+xml")
+        if not (is_nav or is_ncx):
+            continue
+        target = epub_target(opf_path, item.attrib["href"])
+        if target is None:
+            continue
+        path, _ = target
+        try:
+            document = ET.fromstring(archive.read(path))
+        except (KeyError, ET.ParseError):
+            continue
+        links = []
+        if is_nav:
+            for nav in document.findall(".//h:nav", EPUB_NS):
+                kind = nav.get("{http://www.idpf.org/2007/ops}type", "")
+                if "toc" in kind.split():
+                    links.extend((a, a, "href") for a in nav.findall(".//h:a[@href]", EPUB_NS))
+        else:
+            for point in document.findall(".//ncx:navMap//ncx:navPoint", EPUB_NS):
+                label = point.find("ncx:navLabel", EPUB_NS)
+                content = point.find("ncx:content[@src]", EPUB_NS)
+                if label is not None and content is not None:
+                    links.append((label, content, "src"))
+        yield path, document, links
+
+
+def numbered_chapter(label):
+    match = re.match(r"\s*(?:chapter\s+)?([0-9]+)[\s.:–—-]+(.+)", label, re.I | re.S)
+    if match:
+        title = "".join(c for c in match[2].casefold() if c.isalnum())
+        if title:
+            return int(match[1]), title
+    return None
+
+
+def chapter_locations(documents, wanted):
+    """Locate anchored headings and numbered chapter title blocks in spine order."""
+    html = f"{{{EPUB_NS['h']}}}"
+    heading_tags = {f"{html}h{rank}" for rank in range(1, 7)}
+    openings = {}
+    positions = {}
+    for reading_index, (path, document) in enumerate(documents):
+        nodes = {node: i for i, node in enumerate(document.iter())}
+        positions[path, ""] = reading_index, 0
+        for node, index in nodes.items():
+            anchor = node.get("id")
+            if anchor:
+                positions[path, anchor] = reading_index, index
+            if anchor and node.tag in heading_tags:
+                key = numbered_chapter("".join(node.itertext()))
+                if key in wanted:
+                    end = max(nodes[child] for child in node.iter())
+                    openings.setdefault(key, []).append(((path, anchor), (reading_index, end)))
+
+            # Some books use paragraphs for a chapter number and title,
+            # with a horizontal rule between them and an optional subtitle.
+            children = list(node)
+            for i, number in enumerate(children[:-2]):
+                rule, title = children[i + 1:i + 3]
+                number_id = number.get("id")
+                if not number_id or number.tag != f"{html}p" or rule.tag != f"{html}hr" or title.tag != f"{html}p":
+                    continue
+                digits = "".join(number.itertext()).strip()
+                if not re.fullmatch(r"[0-9]+", digits):
+                    continue
+                label = f"{digits}. " + "".join(title.itertext())
+                labels = [label]
+                end = title
+                if i + 3 < len(children):
+                    subtitle = children[i + 3]
+                    if subtitle.tag == title.tag and subtitle.get("class") == title.get("class"):
+                        labels.append(label + " " + "".join(subtitle.itertext()))
+                        end = subtitle
+                last = max(nodes[child] for child in end.iter())
+                for key in {numbered_chapter(label) for label in labels} & wanted:
+                    openings.setdefault(key, []).append(((path, number_id), (reading_index, last)))
+    return openings, positions
+
+
+def repair_epub_toc(ebook, output):
+    """Write a temporary EPUB if any chapter links demonstrably overshoot their title."""
+    if not ebook.lower().endswith(".epub"):
+        return False
+    try:
+        with zipfile.ZipFile(ebook) as archive:
+            opf_path, items, spine = epub_package(archive)
+            navigation = list(navigation_documents(archive, opf_path, items, spine))
+            wanted = {
+                key for _, _, links in navigation for label, _, _ in links
+                if (key := numbered_chapter("".join(label.itertext()))) is not None
+            }
+            if not wanted:
+                return False
+            documents = list(spine_documents(archive, opf_path, items, spine))
+            openings, positions = chapter_locations(documents, wanted)
+            replacements = {}
+            mirrors = {}
+            for path, document, links in navigation:
+                for label, link, attr in links:
+                    key = numbered_chapter("".join(label.itertext()))
+                    candidates = openings.get(key, [])
+                    if len(candidates) != 1:
+                        continue
+                    old = epub_target(path, link.attrib[attr])
+                    new, title_end = candidates[0]
+                    if old not in positions or positions[old] <= title_end:
+                        continue
+                    mirrors[key, old] = new
+                    link.set(attr, relative_epub_link(path, new))
+                    replacements[path] = document
+            if not mirrors:
+                return False
+            for path, document in documents:
+                if path in replacements:
+                    continue  # Already handled the EPUB 3 navigation document.
+                for link in document.findall(".//h:a[@href]", EPUB_NS):
+                    key = numbered_chapter("".join(link.itertext()))
+                    old = epub_target(path, link.attrib["href"])
+                    if (key, old) in mirrors:
+                        link.set("href", relative_epub_link(path, mirrors[key, old]))
+                        replacements[path] = document
+            with zipfile.ZipFile(output, "w") as staged:
+                for member in archive.infolist():
+                    document = replacements.get(member.filename)
+                    data = (archive.read(member) if document is None else
+                            ET.tostring(document, encoding="utf-8", xml_declaration=True))
+                    staged.writestr(member, data)
+    except (FileNotFoundError, KeyError, ValueError, ET.ParseError, zipfile.BadZipFile):
+        return False  # Leave unreadable books to Calibre's existing error handling.
+    print(f"Corrected {len(mirrors)} chapter TOC destinations.")
+    return True
+
+
+def relative_epub_link(document, target):
+    path, fragment = target
+    relative = "" if path == document else posixpath.relpath(path, posixpath.dirname(document) or ".")
+    return quote(relative) + "#" + quote(fragment, safe="")
 
 
 def incomplete_toc(headings, entries):
@@ -186,59 +356,23 @@ def epub_toc_options(ebook):
     if not ebook.lower().endswith(".epub"):
         return []
 
-    ns = {
-        "container": "urn:oasis:names:tc:opendocument:xmlns:container",
-        "opf": "http://www.idpf.org/2007/opf",
-        "ncx": "http://www.daisy.org/z3986/2005/ncx/",
-        "h": "http://www.w3.org/1999/xhtml",
-    }
     try:
         with zipfile.ZipFile(ebook) as archive:
-            container = ET.fromstring(archive.read("META-INF/container.xml"))
-            rootfile = container.find("container:rootfiles/container:rootfile", ns)
-            opf_path = rootfile.attrib["full-path"]
-            package = ET.fromstring(archive.read(opf_path))
-            items = package.findall("opf:manifest/opf:item", ns)
-            spine = package.find("opf:spine", ns)
-            ncx_id = spine.get("toc") if spine is not None else None
+            opf_path, items, spine = epub_package(archive)
             entries = []
-            for item in items:
-                is_nav = "nav" in item.get("properties", "").split()
-                is_ncx = (item.get("id") == ncx_id or
-                          item.get("media-type") == "application/x-dtbncx+xml")
-                if not (is_nav or is_ncx):
-                    continue
-                target = epub_target(opf_path, item.attrib["href"])
-                if target is None:
-                    continue
-                path, _ = target
-                try:
-                    navigation = ET.fromstring(archive.read(path))
-                except (KeyError, ET.ParseError):
-                    continue  # Missing/broken navigation can be rebuilt from headings.
-                links = []
-                if is_nav:
-                    for nav in navigation.findall(".//h:nav", ns):
-                        kind = nav.get("{http://www.idpf.org/2007/ops}type", "")
-                        if "toc" in kind.split():
-                            links.extend((a, a.get("href")) for a in nav.findall(".//h:a", ns))
-                else:
-                    for point in navigation.findall(".//ncx:navPoint", ns):
-                        label = point.find("ncx:navLabel", ns)
-                        content = point.find("ncx:content", ns)
-                        if label is not None and content is not None and content.get("src"):
-                            links.append((label, content.get("src")))
-                for label, href in links:
+            for path, _, links in navigation_documents(archive, opf_path, items, spine):
+                for label, link, attr in links:
                     title = " ".join("".join(label.itertext()).split())
+                    href = link.get(attr)
                     if title and title.casefold() != "start" and href:
                         destination = epub_target(path, href)
                         if destination is not None:
                             entries.append((title, destination))
-            headings = spine_headings(archive, opf_path, items, spine, ns)
+            headings = spine_headings(archive, opf_path, items, spine, EPUB_NS)
             if entries and not incomplete_toc(headings, entries):
                 return []
             options = heading_toc_options(headings)
-    except (OSError, zipfile.BadZipFile, KeyError, AttributeError, ET.ParseError) as error:
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError, ET.ParseError) as error:
         # Let Calibre handle inputs we cannot inspect; never override unknown navigation.
         print(f"Could not inspect EPUB navigation: {error}", file=sys.stderr)
         return []
@@ -249,25 +383,29 @@ def epub_toc_options(ebook):
 
 
 def render_pdf(ebook, pdf_name):
-    """Run Calibre with the existing navigation and typography settings."""
-    subprocess.run(
-        [
-            "ebook-convert",
-            ebook,
-            pdf_name,
-            *epub_toc_options(ebook),
-            "--output-profile=tablet",
-            "--minimum-line-height=1.5",
-            "--change-justification=justify",
-            "--filter-css=background-color,background",
-            f"--extra-css={EXTRA_CONVERSION_CSS}",
-            "--pdf-page-margin-left=72",
-            "--pdf-page-margin-right=72",
-            "--pdf-page-margin-top=72",
-            "--pdf-page-margin-bottom=72",
-        ],
-        check=True,
-    )
+    """Run Calibre with repaired navigation when a chapter anchor is misplaced."""
+    with tempfile.TemporaryDirectory(prefix="ebook-toc-") as directory:
+        staged = str(Path(directory) / Path(ebook).name)
+        if repair_epub_toc(ebook, staged):
+            ebook = staged
+        subprocess.run(
+            [
+                "ebook-convert",
+                ebook,
+                pdf_name,
+                *epub_toc_options(ebook),
+                "--output-profile=tablet",
+                "--minimum-line-height=1.5",
+                "--change-justification=justify",
+                "--filter-css=background-color,background",
+                f"--extra-css={EXTRA_CONVERSION_CSS}",
+                "--pdf-page-margin-left=72",
+                "--pdf-page-margin-right=72",
+                "--pdf-page-margin-top=72",
+                "--pdf-page-margin-bottom=72",
+            ],
+            check=True,
+        )
 
 
 def file_revision(info):

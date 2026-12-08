@@ -6,7 +6,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
-from ebook_to_pdf import BookInbox, epub_toc_options, convert_book, heading_toc_options, render_pdf, spine_headings
+from ebook_to_pdf import (
+    BookInbox,
+    convert_book,
+    epub_toc_options,
+    heading_toc_options,
+    render_pdf,
+    repair_epub_toc,
+    spine_headings,
+)
 
 
 class TocFallbackTests(unittest.TestCase):
@@ -118,6 +126,83 @@ class TocFallbackTests(unittest.TestCase):
         self.assertIn('--use-auto-toc', run.call_args.args[0])
         self.assertTrue(run.call_args.kwargs['check'])
 
+
+
+class TocDestinationTests(unittest.TestCase):
+    def make_epub(self, path, nav=False, ambiguous=False):
+        navigation_item = ('href="nav.xhtml" properties="nav"' if nav else
+                           'href="toc.ncx" media-type="application/x-dtbncx+xml"')
+        kind = 'nav.xhtml' if nav else 'toc.ncx'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('META-INF/container.xml', '''
+                <container xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles>
+                </container>''')
+            archive.writestr('OEBPS/book.opf', f'''
+                <package xmlns="http://www.idpf.org/2007/opf">
+                  <manifest>
+                    <item id="toc" {navigation_item}/>
+                    <item id="chapter" href="text/chapter.xhtml"/>
+                    <item id="body" href="text/body.xhtml"/>
+                    <item id="contents" href="text/contents.xhtml"/>
+                  </manifest>
+                  <spine toc="toc">
+                    <itemref idref="contents"/><itemref idref="chapter"/><itemref idref="body"/>
+                  </spine>
+                </package>''')
+            links = [
+                ('1. T HEME: U NIVERSAL MEANING', 'text/body.xhtml#late'),
+                ('2. Dialogue', 'text/body.xhtml#correct-alias'),
+            ]
+            if nav:
+                listing = ''.join(f'<li><a href="{href}">{title}</a></li>' for title, href in links)
+                navigation = TocFallbackTests.xhtml(
+                    '<nav xmlns:epub="http://www.idpf.org/2007/ops" epub:type="toc">'
+                    f'<ol>{listing}</ol></nav>')
+            else:
+                listing = ''.join(
+                    f'<navPoint><navLabel><text>{title}</text></navLabel>'
+                    f'<content src="{href}"/></navPoint>' for title, href in links)
+                navigation = f'<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap>{listing}</navMap></ncx>'
+            archive.writestr('OEBPS/' + kind, navigation)
+            archive.writestr('OEBPS/text/contents.xhtml', TocFallbackTests.xhtml('''
+                <a href="body.xhtml#late">1. THEME: UNIVERSAL MEANING</a>
+                <a href="body.xhtml#late">Unrelated link</a>
+                <a href="body.xhtml#correct-alias">2. Dialogue</a>'''))
+            archive.writestr('OEBPS/text/chapter.xhtml', TocFallbackTests.xhtml('''
+                <p id="start">1</p><hr/>
+                <p class="title">THEME</p><p class="title">Universal Meaning</p>'''))
+            duplicate = '<h1 id="duplicate">1. Theme: Universal Meaning</h1>' if ambiguous else ''
+            archive.writestr('OEBPS/text/body.xhtml', TocFallbackTests.xhtml(
+                duplicate + '<p>Chapter body <a id="late"/> text.</p>'
+                '<h1 id="chapter-two">2. <span id="correct-alias">Dialogue</span></h1>'))
+        return 'OEBPS/' + kind
+
+    def test_repairs_bookmark_and_matching_contents_link(self):
+        for nav in (False, True):
+            with self.subTest(nav=nav), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / 'original.epub'
+                output = Path(directory) / 'repaired.epub'
+                navigation = self.make_epub(source, nav=nav)
+                original = source.read_bytes()
+                self.assertTrue(repair_epub_toc(str(source), output))
+                self.assertEqual(source.read_bytes(), original)
+                with zipfile.ZipFile(output) as archive:
+                    attr = 'href' if nav else 'src'
+                    nav_links = ET.fromstring(archive.read(navigation)).findall(f'.//*[@{attr}]')
+                    self.assertEqual([link.get(attr) for link in nav_links],
+                                     ['text/chapter.xhtml#start', 'text/body.xhtml#correct-alias'])
+                    contents = ET.fromstring(archive.read('OEBPS/text/contents.xhtml'))
+                    self.assertEqual([a.get('href') for a in contents.findall('.//{*}a')],
+                                     ['chapter.xhtml#start', 'body.xhtml#late', 'body.xhtml#correct-alias'])
+
+    def test_preserves_ambiguous_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'original.epub'
+            output = Path(directory) / 'repaired.epub'
+            self.make_epub(source, ambiguous=True)
+            self.assertFalse(repair_epub_toc(str(source), output))
+            self.assertFalse(output.exists())
 
 
 class SafeConversionTests(unittest.TestCase):
