@@ -1,7 +1,156 @@
 #!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo "Usage: $(basename "$0") [process_name]"
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage
+    exit 0
+fi
 
 process_name=${1:-mosh-server}
+grace_seconds=${KILL_PROCESS_ALL_GRACE_SECONDS:-5}
+kill_wait_seconds=2
 
-script_name=$(basename $0)
+find_processes() {
+    ps -eo pid=,ppid=,stat=,comm= | KILL_TARGET="$process_name" awk -v self_pid="$$" '
+        BEGIN {
+            needle = tolower(ENVIRON["KILL_TARGET"])
+            if (needle == "") {
+                exit 2
+            }
+        }
+        {
+            pid = $1
+            ppid = $2
+            stat = $3
+            ppid_of[pid] = ppid
+            if (stat ~ /^Z/) {
+                next
+            }
+            line = $0
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", line)
+            base = line
+            sub(/^.*\//, "", base)
+            if (index(tolower(base), needle) > 0) {
+                matched[pid] = 1
+            }
+        }
+        END {
+            p = self_pid
+            while (p > 1 && !(p in excluded)) {
+                excluded[p] = 1
+                p = ppid_of[p]
+            }
+            for (pid in matched) {
+                if (pid in excluded) {
+                    continue
+                }
+                is_descendant = 0
+                q = ppid_of[pid]
+                while (q > 1) {
+                    if (q == self_pid) {
+                        is_descendant = 1
+                        break
+                    }
+                    q = ppid_of[q]
+                }
+                if (is_descendant) {
+                    continue
+                }
+                if ((ppid_of[pid] in matched) && !(ppid_of[pid] in excluded)) {
+                    print "child", pid
+                } else {
+                    print "top", pid
+                }
+            }
+        }
+    '
+}
 
-ps aux | grep $process_name | grep -v grep | grep -v $script_name | awk '{ print $2 }' | xargs kill -2 2>/dev/null || echo $process_name isn\'t running.
+alive_pids() {
+    if (($# == 0)); then
+        return 0
+    fi
+    local csv
+    csv=$(IFS=,; echo "$*")
+    ps -p "$csv" -o pid=,stat= 2>/dev/null | awk '$2 !~ /^Z/ { print $1 }' || true
+}
+
+wait_for_exit() {
+    local timeout_tenths=$1
+    shift
+    local remaining=("$@")
+    local elapsed=0
+    local alive_out pid
+
+    while ((${#remaining[@]} > 0)); do
+        alive_out=$(alive_pids "${remaining[@]}")
+        remaining=()
+        if [[ -n "$alive_out" ]]; then
+            while IFS= read -r pid; do
+                [[ -n "$pid" ]] && remaining+=("$pid")
+            done <<< "$alive_out"
+        fi
+        if ((${#remaining[@]} == 0 || elapsed >= timeout_tenths)); then
+            break
+        fi
+        sleep 0.1
+        elapsed=$((elapsed + 1))
+    done
+
+    if ((${#remaining[@]} > 0)); then
+        printf '%s\n' "${remaining[@]}"
+    fi
+}
+
+top_pids=()
+all_pids=()
+while IFS=' ' read -r kind pid; do
+    [[ -n "$pid" ]] || continue
+    all_pids+=("$pid")
+    if [[ "$kind" == "top" ]]; then
+        top_pids+=("$pid")
+    fi
+done < <(find_processes)
+
+if ((${#all_pids[@]} == 0)); then
+    echo "$process_name isn't running."
+    exit 0
+fi
+
+# Send SIGTERM to top-level matched processes first so apps like Google Chrome
+# can shut down cleanly and terminate their own helper processes.
+if ((${#top_pids[@]} > 0)); then
+    kill -TERM "${top_pids[@]}" 2>/dev/null || true
+else
+    kill -TERM "${all_pids[@]}" 2>/dev/null || true
+fi
+
+grace_tenths=$(awk -v s="$grace_seconds" 'BEGIN { t = int(s * 10 + 0.5); print (t < 1 ? 1 : t) }')
+remaining_out=$(wait_for_exit "$grace_tenths" "${all_pids[@]}")
+remaining=()
+if [[ -n "$remaining_out" ]]; then
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] && remaining+=("$pid")
+    done <<< "$remaining_out"
+fi
+
+if ((${#remaining[@]} > 0)); then
+    kill -KILL "${remaining[@]}" 2>/dev/null || true
+    kill_wait_tenths=$((kill_wait_seconds * 10))
+    remaining_out=$(wait_for_exit "$kill_wait_tenths" "${remaining[@]}")
+    remaining=()
+    if [[ -n "$remaining_out" ]]; then
+        while IFS= read -r pid; do
+            [[ -n "$pid" ]] && remaining+=("$pid")
+        done <<< "$remaining_out"
+    fi
+fi
+
+if ((${#remaining[@]} > 0)); then
+    echo "Failed to terminate $process_name (PIDs: ${remaining[*]})." >&2
+    exit 1
+fi
