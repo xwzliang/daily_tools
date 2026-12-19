@@ -16,6 +16,17 @@ kill_wait_seconds=2
 
 find_processes() {
     ps -eo pid=,ppid=,stat=,comm= | KILL_TARGET="$process_name" awk -v self_pid="$$" '
+        function is_excluded_process(full_cmd, base_cmd, lower_full, lower_base) {
+            lower_full = tolower(full_cmd)
+            lower_base = tolower(base_cmd)
+            return (index(lower_full, "chromeremotedesktop") > 0 ||
+                    index(lower_full, "chrome remote desktop") > 0 ||
+                    index(lower_full, "chrome-remote-desktop") > 0 ||
+                    index(lower_full, "chrome_remote_desktop") > 0 ||
+                    index(lower_full, "org.chromium.chromoting") > 0 ||
+                    index(lower_base, "remoting_me2me_host") > 0 ||
+                    index(lower_base, "remoting_agent_process_broker") > 0)
+        }
         BEGIN {
             needle = tolower(ENVIRON["KILL_TARGET"])
             if (needle == "") {
@@ -34,6 +45,9 @@ find_processes() {
             sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", line)
             base = line
             sub(/^.*\//, "", base)
+            if (is_excluded_process(line, base)) {
+                next
+            }
             if (index(tolower(base), needle) > 0) {
                 matched[pid] = 1
             }

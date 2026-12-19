@@ -143,6 +143,28 @@ done
         proc.wait(timeout=5)
         self.assertEqual(proc.returncode, -signal.SIGKILL)
 
+    def test_never_kills_chrome_remote_desktop_even_when_name_matches(self):
+        loop = """
+echo ready > "$1"
+while true; do
+    sleep 0.1
+done
+"""
+        crd_bin = self.spawn_named(f"chrome-remote-desktop-host-{self.token}", loop)
+        crd_app = self.spawn_named(
+            f"remoting_me2me_host_{self.token}",
+            loop,
+            subdir="ChromeRemoteDesktopHost.app/Contents/MacOS",
+        )
+        crd_space = self.spawn_named(f"Chrome Remote Desktop Host {self.token}", loop)
+
+        result = self.invoke(self.token)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"{self.token} isn't running.")
+        self.assertIsNone(crd_bin.poll())
+        self.assertIsNone(crd_app.poll())
+        self.assertIsNone(crd_space.poll())
+
     def test_not_running_prints_message_and_exits_zero(self):
         missing = f"nonexistent_{self.token}"
         result = self.invoke(missing)
