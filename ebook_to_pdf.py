@@ -300,17 +300,37 @@ def relative_epub_link(document, target):
     return quote(relative) + "#" + quote(fragment, safe="")
 
 
+def heading_matches_label(heading, label):
+    heading = heading.casefold()
+    label = label.casefold()
+    if label == heading:
+        return True
+    return label.startswith(heading) and not label[len(heading)].isalnum()
+
+
 def incomplete_toc(headings, entries):
     """Check chapter-level coverage, allowing the publisher to omit subheadings."""
     targets = {target for _, target in entries}
-    labels = {(path, title.casefold()) for title, (path, _) in entries}
+    labels_by_path = {}
+    for title, (path, _) in entries:
+        labels_by_path.setdefault(path, []).append(title)
+    headings_by_path = {}
+    for _, title, (path, fragment) in headings:
+        headings_by_path.setdefault(path, []).append((title, fragment))
+    file_targets = {
+        path for entry_title, (path, fragment) in entries
+        if not fragment or not any(
+            (bool(h_frag) and h_frag == fragment) or heading_matches_label(h_title, entry_title)
+            for h_title, h_frag in headings_by_path.get(path, ())
+        )
+    }
     coverage = {}
     seen_paths = set()
     for rank, title, (path, fragment) in headings:
         present = (
             (bool(fragment) and (path, fragment) in targets)
-            or (path, title.casefold()) in labels
-            or (path not in seen_paths and (path, "") in targets)
+            or any(heading_matches_label(title, label) for label in labels_by_path.get(path, ()))
+            or (path not in seen_paths and path in file_targets)
         )
         if title.casefold() not in {"contents", "table of contents"}:
             coverage.setdefault(rank, []).append(present)

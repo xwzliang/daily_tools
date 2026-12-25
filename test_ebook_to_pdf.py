@@ -109,6 +109,38 @@ class TocFallbackTests(unittest.TestCase):
     def test_no_navigation_manifest_item(self):
         self.assertIn('--use-auto-toc', self.options(absent=True))
 
+    def test_preserves_combined_heading_and_subtitle_navigation(self):
+        documents = [
+            '<h1 id="ack">ACKNOWLEDGMENTS</h1>',
+            '<h1 id="p1">PART I</h1><p id="p1-title">Conceiving the Character</p>',
+            '<h2 id="c1">Chapter One</h2><p id="c1-title">Fingering Smoke</p>',
+            '<h1 id="p2">PART II</h1><p id="p2-title">Developing the Character</p>',
+            '<h2 id="c4">Chapter Four</h2><p id="c4-title">Five Cornerstones</p>',
+        ]
+        entries = [
+            ('ACKNOWLEDGMENTS', 'chapter0.xhtml'),
+            ('PART I — Conceiving the Character', 'chapter1.xhtml#p1-title'),
+            ('Chapter One — Fingering Smoke', 'chapter2.xhtml#c1-title'),
+            ('PART II — Developing the Character', 'chapter3.xhtml#p2-title'),
+            ('Five Cornerstones', 'chapter4.xhtml#c4-title'),
+        ]
+        for nav in (False, True):
+            with self.subTest(nav=nav):
+                self.assertEqual([], self.options(entries, nav, documents=documents))
+
+    def test_prefix_label_match_respects_word_boundary(self):
+        documents = [
+            '<h1 id="p0">INTRODUCTION</h1>',
+            '<h1 id="p1">PART I</h1><h1 id="p2">PART II</h1>',
+        ]
+        entries = [
+            ('INTRODUCTION', 'chapter0.xhtml'),
+            ('PART II — Developing', 'chapter1.xhtml#p2-title'),
+        ]
+        for nav in (False, True):
+            with self.subTest(nav=nav):
+                self.assertIn('--use-auto-toc', self.options(entries, nav, documents=documents))
+
     def test_preserves_valid_navigation(self):
         for nav in (False, True):
             for labels in (('Chapter One',), ('Start', 'Chapter One')):
